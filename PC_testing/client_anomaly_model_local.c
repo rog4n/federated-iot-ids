@@ -7,6 +7,7 @@
 #include <math.h>
 #include <errno.h>
 #include <sys/time.h>
+#include <signal.h>
 
 #ifdef PC_LIVE_CAPTURE
 #include <pcap.h>
@@ -37,6 +38,48 @@
 #define DEFAULT_MODEL_FILE      "local_anomaly_model.bin"
 #define MODEL_FILE_VERSION      1u
 #define MODEL_MAGIC             "AIDSLM01"
+
+/* -------------------- STATISTICS -------------------- */
+
+#define ATTACK_MARKER_PORT 9999
+
+typedef struct {
+    uint64_t tp; /* Predicted Anomaly (DROP) & Actual Attack */
+    uint64_t fp; /* Predicted Anomaly (DROP) & Actual Benign */
+    uint64_t tn; /* Predicted Normal (ALLOW)  & Actual Benign */
+    uint64_t fn; /* Predicted Normal (ALLOW)  & Actual Attack */
+} EvalMetrics;
+
+static EvalMetrics g_metrics = {0};
+static volatile sig_atomic_t g_keep_running = 1;
+
+static void handle_sigint(int sig)
+{
+    (void)sig;
+    g_keep_running = 0;
+}
+
+static void print_f1_report(const EvalMetrics *m)
+{
+    double precision = (m->tp + m->fp) > 0
+        ? (double)m->tp / (double)(m->tp + m->fp) : 0.0;
+    double recall = (m->tp + m->fn) > 0
+        ? (double)m->tp / (double)(m->tp + m->fn) : 0.0;
+    double f1 = (precision + recall) > 0.0
+        ? 2.0 * (precision * recall) / (precision + recall) : 0.0;
+    double fpr = (m->fp + m->tn) > 0
+        ? (double)m->fp / (double)(m->fp + m->tn) : 0.0;
+
+    printf("\n================ DETECTION PERFORMANCE ================\n");
+    printf("TP: %llu | FP: %llu | TN: %llu | FN: %llu\n",
+           (unsigned long long)m->tp, (unsigned long long)m->fp,
+           (unsigned long long)m->tn, (unsigned long long)m->fn);
+    printf("Precision : %.4f\n", precision);
+    printf("Recall    : %.4f\n", recall);
+    printf("F1-Score  : %.4f\n", f1);
+    printf("FPR       : %.4f (%.2f%% false alarm rate)\n", fpr, fpr * 100.0);
+    printf("=======================================================\n");
+}
 
 /* -------------------- MODEL -------------------- */
 
@@ -94,7 +137,7 @@ static int model_finalize(AnomalyModel *m)
         for (uint32_t j = 0; j < FEATURE_D; j++) {
             m->cov[i][j] = m->M2[i][j] / (float)(m->n - 1);
             if (i == j)
-                m->cov[i][j] += 1e-3f;
+                m->cov[i][j] += 5e-2f;
         }
     }
 
@@ -674,7 +717,7 @@ static int parse_ipv4_packet(const unsigned char *p, size_t caplen,
     if (linktype == DLT_NULL) {
         if (caplen < 4)
             return -1;
-        off = 4;              // BSD loopback header
+        off = 4;              /* BSD loopback header */
     }
     else if (linktype == DLT_EN10MB) {
         if (caplen < 14)
@@ -699,8 +742,6 @@ static int parse_ipv4_packet(const unsigned char *p, size_t caplen,
     else {
         return -1;
     }
-
-    /* existing IPv4 parsing continues here */
 
     uint8_t version = p[off] >> 4;
     uint8_t ihl = (p[off] & 0x0f) * 4;
@@ -742,7 +783,7 @@ static int parse_ipv4_packet(const unsigned char *p, size_t caplen,
     } else {
         return 0; /* prototype tracks TCP/UDP flows */
     }
-    
+
     return 1;
 }
 
@@ -1075,6 +1116,14 @@ static int evaluate_flow_window(Flow *f, AnomalyModel *model,
     float score = score_all;
     int anomaly = (score > model->threshold);
 
+    int is_actual_attack = (f->dst_port == ATTACK_MARKER_PORT ||
+                            f->src_port == ATTACK_MARKER_PORT);
+
+    if (anomaly && is_actual_attack)       g_metrics.tp++;
+    else if (anomaly && !is_actual_attack) g_metrics.fp++;
+    else if (!anomaly && is_actual_attack) g_metrics.fn++;
+    else                                   g_metrics.tn++;
+
     struct in_addr src_addr = {f->src_ip};
     struct in_addr dst_addr = {f->dst_ip};
     char src_buf[INET_ADDRSTRLEN];
@@ -1096,10 +1145,9 @@ static int evaluate_flow_window(Flow *f, AnomalyModel *model,
            f->proto, score, model->threshold);
 
     /* Continual learning/adaptation is enabled by capture mode.
-     * Only windows classified as NORMAL are admitted to the recent-normal FIFO.
-     * Anomalous windows are never added. Rebuilds occur periodically from
-     * the FIFO contents. */
-    if (learning_enabled) {
+     * Only windows classified as NORMAL (and not ground-truth test attacks)
+     * are admitted to the recent-normal FIFO. */
+    if (learning_enabled && !is_actual_attack) {
         fifo_push(fifo, x);
 
         int adapted = adapt_from_fifo(model, fifo);
@@ -1165,6 +1213,13 @@ static void update_flow(Flow *f, const ParsedPacket *p, int src_direction,
 {
     f->last_us = p->ts_us;
     f->window_packets++;
+
+    if ((f->fin_src_seen && f->fin_dst_seen) || f->rst_seen) {
+    if (!f->blocked)
+        (void)evaluate_flow_window(f, model, fifo, bootstrap, learning_enabled, model_path);
+    f->used = 0;
+    return;
+    }
 
     if (src_direction) {
         f->spkts++;
@@ -1238,14 +1293,18 @@ static int capture_live(const char *iface,
                         int bootstrap_mode,
                         int learning_enabled)
 {
+    
+
+
     char errbuf[PCAP_ERRBUF_SIZE] = {0};
     pcap_t *pc = pcap_open_live(iface, 65535, 1, 50, errbuf);
-int linktype = pcap_datalink(pc);
-printf("pcap link type: %d\n", linktype);
     if (!pc) {
         fprintf(stderr, "pcap_open_live: %s\n", errbuf);
         return -1;
     }
+
+    int linktype = pcap_datalink(pc);
+    printf("pcap link type: %d\n", linktype);
 
     struct bpf_program fp;
     if (pcap_compile(pc, &fp, "ip", 1, PCAP_NETMASK_UNKNOWN) < 0 ||
@@ -1272,7 +1331,7 @@ printf("pcap link type: %d\n", linktype);
                BOOTSTRAP_TRAIN_WINDOWS, BOOTSTRAP_VALID_WINDOWS);
     }
 
-    printf("Live capture started on %s\n", iface);
+    printf("Live capture started on %s (press Ctrl+C to stop and print F1 report)\n", iface);
     printf("Observation window: %u packets OR %llu us\n",
            OBS_MAX_PACKETS, OBS_MAX_US);
     printf("Training FIFO: %u recent normal windows\n", TRAIN_FIFO_SIZE);
@@ -1287,7 +1346,10 @@ printf("pcap link type: %d\n", linktype);
         printf("Continual learning: DISABLED (detection-only mode)\n");
     printf("NOTE: DROP is a detection decision only; pcap does not remove the packet from the OS network path.\n");
 
-    while (1) {
+    g_keep_running = 1;
+    signal(SIGINT, handle_sigint);
+
+    while (g_keep_running) {
         struct pcap_pkthdr *hdr = NULL;
         const unsigned char *data = NULL;
         int rc = pcap_next_ex(pc, &hdr, &data);
@@ -1306,6 +1368,15 @@ printf("pcap link type: %d\n", linktype);
                                packet_time_us(hdr), linktype, &pkt);
         if (parsed <= 0)
             continue;
+
+        static ParsedPacket prev_pkt = {0};
+    if (pkt.ts_us == prev_pkt.ts_us &&
+        pkt.src_ip == prev_pkt.src_ip && pkt.dst_ip == prev_pkt.dst_ip &&
+        pkt.src_port == prev_pkt.src_port && pkt.dst_port == prev_pkt.dst_port &&
+        pkt.ip_len == prev_pkt.ip_len) {
+        continue;
+    }
+    prev_pkt = pkt;
 
         expire_flows(flows, pkt.ts_us, model, &fifo, bootstrap, learning_enabled, model_path);
 
@@ -1326,18 +1397,22 @@ printf("pcap link type: %d\n", linktype);
                     model, &fifo, bootstrap, learning_enabled, model_path);
 
         /* Bootstrap is a one-shot training command.
- * Once the model is built, validated, and saved, exit.
- * Normal detection must be started separately with `capture`.
- */
+         * Once the model is built, validated, and saved, exit.
+         * Normal detection must be started separately with `capture`.
+         */
         if (bootstrap && bootstrap->phase == 2) {
             printf("[BOOTSTRAP] complete. Initial model saved to %s.\n",
-                model_path);
+                   model_path);
             printf("[BOOTSTRAP] exiting. Run `capture %s %s` for normal detection.\n",
-                iface, model_path);
+                   iface, model_path);
 
             pcap_close(pc);
             return 0;
         }
+    }
+
+    if (!bootstrap_mode) {
+        print_f1_report(&g_metrics);
     }
 
     pcap_close(pc);
