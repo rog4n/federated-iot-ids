@@ -9,6 +9,8 @@
 #include <sys/time.h>
 #include <signal.h>
 
+#define ADAPT_ADMIT_MULT        2.0f
+
 #ifdef PC_LIVE_CAPTURE
 #include <pcap.h>
 #endif
@@ -31,9 +33,9 @@
 #define BOOTSTRAP_VALID_WINDOWS 128
 #define BOOTSTRAP_THRESHOLD_Q   0.99f
 
-#define TRAIN_FIFO_SIZE         128
-#define ADAPT_MIN_SAMPLES       64
-#define ADAPT_UPDATE_INTERVAL   32
+#define TRAIN_FIFO_SIZE         256
+#define ADAPT_MIN_SAMPLES       128
+#define ADAPT_UPDATE_INTERVAL   64
 
 #define DEFAULT_MODEL_FILE      "local_anomaly_model.bin"
 #define MODEL_FILE_VERSION      1u
@@ -137,7 +139,7 @@ static int model_finalize(AnomalyModel *m)
         for (uint32_t j = 0; j < FEATURE_D; j++) {
             m->cov[i][j] = m->M2[i][j] / (float)(m->n - 1);
             if (i == j)
-                m->cov[i][j] += 5e-2f;
+                m->cov[i][j] += 1e-2f;
         }
     }
 
@@ -418,8 +420,6 @@ static float percentile99(const float *scores, uint32_t n)
     if (n == 0)
         return 0.0f;
 
-    /* Small fixed-size temporary buffer: bootstrap uses 128 samples and
-     * continual adaptation uses 64 calibration samples. */
     float tmp[BOOTSTRAP_VALID_WINDOWS];
     if (n > BOOTSTRAP_VALID_WINDOWS)
         n = BOOTSTRAP_VALID_WINDOWS;
@@ -427,10 +427,16 @@ static float percentile99(const float *scores, uint32_t n)
     memcpy(tmp, scores, n * sizeof(float));
     qsort(tmp, n, sizeof(float), float_compare);
 
-    uint32_t idx = (uint32_t)ceilf(BOOTSTRAP_THRESHOLD_Q * (float)(n - 1));
-    if (idx >= n)
-        idx = n - 1;
-    return tmp[idx];
+    /* Weibull position: E[F(X_(k))] = k / (n + 1) */
+    float pos = BOOTSTRAP_THRESHOLD_Q * (float)(n + 1) - 1.0f;
+    if (pos <= 0.0f)
+        return tmp[0];
+    if (pos >= (float)(n - 1))
+        return tmp[n - 1];
+
+    uint32_t lo = (uint32_t)floorf(pos);
+    float frac = pos - (float)lo;
+    return tmp[lo] + frac * (tmp[lo + 1] - tmp[lo]);
 }
 
 /* -------------------- CONTINUAL-LEARNING FIFO -------------------- */
@@ -476,10 +482,11 @@ static int adapt_from_fifo(AnomalyModel *model, TrainingFIFO *fifo)
         fifo->since_rebuild < ADAPT_UPDATE_INTERVAL)
         return 0;
 
+    const float alpha = 0.25f;
     AnomalyModel updated = *model;
     float old_threshold = model->threshold;
 
-    /* Train the NEW Gaussian using the oldest 64 windows. */
+    /* 1. Estimate a fresh Gaussian from the oldest half of the FIFO. */
     model_reset_stats(&updated);
     updated.threshold = old_threshold;
 
@@ -489,14 +496,47 @@ static int adapt_from_fifo(AnomalyModel *model, TrainingFIFO *fifo)
     if (model_finalize(&updated) != 0)
         return -1;
 
-    /* Calibrate the NEW threshold using a separate held-out half of the FIFO. */
+    /* 2. EMA-blend mean and covariance with the prior model.
+     *    Both matrices are SPD (with the same diagonal ridge), so their
+     *    convex combination stays SPD. */
+    for (uint32_t i = 0; i < FEATURE_D; i++) {
+        updated.mean[i] = (1.0f - alpha) * model->mean[i] +
+                          alpha * updated.mean[i];
+        for (uint32_t j = 0; j < FEATURE_D; j++) {
+            updated.cov[i][j] = (1.0f - alpha) * model->cov[i][j] +
+                                alpha * updated.cov[i][j];
+        }
+    }
+
+    /* 3. Recompute the Cholesky factor L for the blended covariance matrix. */
+    memset(updated.L, 0, sizeof(updated.L));
+    for (uint32_t i = 0; i < FEATURE_D; i++) {
+        for (uint32_t j = 0; j <= i; j++) {
+            float sum = updated.cov[i][j];
+            for (uint32_t k = 0; k < j; k++)
+                sum -= updated.L[i][k] * updated.L[j][k];
+
+            if (i == j) {
+                if (sum <= 0.0f)
+                    return -1;
+                updated.L[i][j] = sqrtf(sum);
+            } else {
+                if (updated.L[j][j] == 0.0f)
+                    return -1;
+                updated.L[i][j] = sum / updated.L[j][j];
+            }
+        }
+    }
+
+    /* 4. Calibrate threshold on the held-out newer half, then EMA-smooth it. */
     float calibration_scores[ADAPT_MIN_SAMPLES];
     for (uint32_t i = 0; i < ADAPT_MIN_SAMPLES; i++) {
         const float *x = training_fifo_ptr(fifo, ADAPT_MIN_SAMPLES + i);
         calibration_scores[i] = mahalanobis_score(&updated, x);
     }
 
-    float new_threshold = percentile99(calibration_scores, ADAPT_MIN_SAMPLES);
+    float raw_threshold = percentile99(calibration_scores, ADAPT_MIN_SAMPLES);
+    float new_threshold = (1.0f - alpha) * old_threshold + alpha * raw_threshold;
     if (new_threshold < 1e-6f)
         new_threshold = 1e-6f;
 
@@ -504,13 +544,12 @@ static int adapt_from_fifo(AnomalyModel *model, TrainingFIFO *fifo)
     *model = updated;
     fifo->since_rebuild = 0;
 
-    printf("[ADAPT] Gaussian rebuilt from %u normal windows; "
-           "threshold calibrated from %u held-out windows: %.6f -> %.6f\n",
-           ADAPT_MIN_SAMPLES, ADAPT_MIN_SAMPLES,
-           old_threshold, new_threshold);
+    printf("[ADAPT] EMA-blended (alpha=%.2f) from %u normal windows; "
+           "threshold calibrated from %u held-out windows: %.6f -> %.6f (raw=%.6f)\n",
+           alpha, ADAPT_MIN_SAMPLES, ADAPT_MIN_SAMPLES,
+           old_threshold, new_threshold, raw_threshold);
     return 1;
 }
-
 /* -------------------- FEDERATION SOCKET -------------------- */
 
 static int write_exact(int sock, const void *buf, size_t len)
@@ -700,6 +739,8 @@ typedef struct {
     uint8_t tcp_flags;
     uint16_t ip_len;
     uint64_t ts_us;
+    uint16_t ip_id;
+    uint32_t tcp_seq;
 } ParsedPacket;
 
 static uint64_t packet_time_us(const struct pcap_pkthdr *h)
@@ -765,6 +806,8 @@ static int parse_ipv4_packet(const unsigned char *p, size_t caplen,
     out->ip_len = total_len;
     out->ts_us = ts_us;
     out->tcp_flags = 0;
+    out->ip_id = ntohs(*(const uint16_t *)(p + off + 4));
+
 
     const unsigned char *l4 = p + off + ihl;
     size_t l4_len = total_len - ihl;
@@ -774,6 +817,7 @@ static int parse_ipv4_packet(const unsigned char *p, size_t caplen,
             return -1;
         out->src_port = ntohs(*(const uint16_t *)(l4 + 0));
         out->dst_port = ntohs(*(const uint16_t *)(l4 + 2));
+        out->tcp_seq = ntohl(*(const uint32_t *)(l4 + 4));
         out->tcp_flags = l4[13];
     } else if (out->proto == IPPROTO_UDP) {
         if (l4_len < 8)
@@ -1137,17 +1181,17 @@ static int evaluate_flow_window(Flow *f, AnomalyModel *model,
         printf("[DROP DECISION] %s:%u -> %s:%u proto=%u score=%.3f threshold=%.3f\n",
                src_buf, f->src_port, dst_buf, f->dst_port,
                f->proto, score, model->threshold);
-        return 1;
+    } else {
+        printf("[ALLOW] %s:%u -> %s:%u proto=%u score=%.3f threshold=%.3f\n",
+               src_buf, f->src_port, dst_buf, f->dst_port,
+               f->proto, score, model->threshold);
     }
-
-    printf("[ALLOW] %s:%u -> %s:%u proto=%u score=%.3f threshold=%.3f\n",
-           src_buf, f->src_port, dst_buf, f->dst_port,
-           f->proto, score, model->threshold);
 
     /* Continual learning/adaptation is enabled by capture mode.
      * Only windows classified as NORMAL (and not ground-truth test attacks)
      * are admitted to the recent-normal FIFO. */
-    if (learning_enabled && !is_actual_attack) {
+    float admit_limit = ADAPT_ADMIT_MULT * model->threshold;
+    if (learning_enabled && !is_actual_attack && score <= admit_limit) {
         fifo_push(fifo, x);
 
         int adapted = adapt_from_fifo(model, fifo);
@@ -1214,12 +1258,7 @@ static void update_flow(Flow *f, const ParsedPacket *p, int src_direction,
     f->last_us = p->ts_us;
     f->window_packets++;
 
-    if ((f->fin_src_seen && f->fin_dst_seen) || f->rst_seen) {
-    if (!f->blocked)
-        (void)evaluate_flow_window(f, model, fifo, bootstrap, learning_enabled, model_path);
-    f->used = 0;
-    return;
-    }
+    
 
     if (src_direction) {
         f->spkts++;
@@ -1257,8 +1296,17 @@ static void update_flow(Flow *f, const ParsedPacket *p, int src_direction,
         if (p->tcp_flags & 0x04) f->rst_seen = 1;
     }
 
+    
+
     if (f->blocked)
         return;
+
+    if ((f->fin_src_seen && f->fin_dst_seen) || f->rst_seen) {
+    if (!f->blocked)
+        (void)evaluate_flow_window(f, model, fifo, bootstrap, learning_enabled, model_path);
+    f->used = 0;
+    return;
+    }
 
     if (f->window_packets >= OBS_MAX_PACKETS ||
         p->ts_us - f->window_start_us >= OBS_MAX_US) {
@@ -1287,6 +1335,20 @@ static void expire_flows(Flow *flows, uint64_t now_us,
     }
 }
 
+static void flush_all_flows(Flow *flows, AnomalyModel *model, TrainingFIFO *fifo,
+                            SafeBootstrap *bootstrap, int learning_enabled,
+                            const char *model_path)
+{
+    for (uint32_t i = 0; i < MAX_FLOWS; i++) {
+        if (!flows[i].used)
+            continue;
+        if (!flows[i].blocked)
+            (void)evaluate_flow_window(&flows[i], model, fifo, bootstrap,
+                                       learning_enabled, model_path);
+        flows[i].used = 0;
+    }
+}
+
 static int capture_live(const char *iface,
                         AnomalyModel *model,
                         const char *model_path,
@@ -1294,7 +1356,6 @@ static int capture_live(const char *iface,
                         int learning_enabled)
 {
     
-
 
     char errbuf[PCAP_ERRBUF_SIZE] = {0};
     pcap_t *pc = pcap_open_live(iface, 65535, 1, 50, errbuf);
@@ -1371,11 +1432,12 @@ static int capture_live(const char *iface,
 
         static ParsedPacket prev_pkt = {0};
     if (pkt.ts_us == prev_pkt.ts_us &&
-        pkt.src_ip == prev_pkt.src_ip && pkt.dst_ip == prev_pkt.dst_ip &&
-        pkt.src_port == prev_pkt.src_port && pkt.dst_port == prev_pkt.dst_port &&
-        pkt.ip_len == prev_pkt.ip_len) {
-        continue;
-    }
+    pkt.ip_id == prev_pkt.ip_id &&
+    pkt.tcp_seq == prev_pkt.tcp_seq &&
+    pkt.src_ip == prev_pkt.src_ip && pkt.dst_ip == prev_pkt.dst_ip &&
+    pkt.src_port == prev_pkt.src_port && pkt.dst_port == prev_pkt.dst_port) {
+    continue;
+}
     prev_pkt = pkt;
 
         expire_flows(flows, pkt.ts_us, model, &fifo, bootstrap, learning_enabled, model_path);
@@ -1412,6 +1474,7 @@ static int capture_live(const char *iface,
     }
 
     if (!bootstrap_mode) {
+        flush_all_flows(flows, model, &fifo, bootstrap, learning_enabled, model_path);
         print_f1_report(&g_metrics);
     }
 
@@ -1453,7 +1516,8 @@ int main(int argc, char **argv)
         print_normalization(&model);
         /* capture = detection + automatic continual adaptation. */
         printf("Capture mode: detection + automatic continual learning enabled.\n");
-        return capture_live(iface, &model, model_path, 0, 1);
+        int learning_enabled = (argc >= 5 && strcmp(argv[4], "0") == 0) ? 0 : 1;
+        return capture_live(iface, &model, model_path, 0, learning_enabled);
     }
 #endif
 
