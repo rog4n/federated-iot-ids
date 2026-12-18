@@ -94,7 +94,6 @@ Earlier ablation runs isolated the impact of FIFO sample size (`128` vs. `256`) 
 
 - **Concept-drift benchmarks:** Shift benign HTTP payload sizes mid-stream (e.g., `64–512 B` → `2–4 KB`) to measure upward threshold adaptation and recovery versus a frozen static baseline.
 - **Active enforcement prototype:** Integrate `[DROP DECISION]` with macOS `pf` tables (and evaluate `nftables`/NFQUEUE or eBPF/XDP on Linux).
-- **Multi-client federated rounds & public datasets:** Evaluate accuracy and robustness across multi-client runs and public PCAP replays (e.g., UNSW-NB15).
 - **Sensitivity & resource profiling:** Sweep threshold quantiles, window sizes, and `ADAPT_ADMIT_MULT`; benchmark CPU and memory usage on constrained edge hardware.
 - **Communication overhead tracking:** Measure round-trip costs across the `87`-float (`348`-byte) payload plus `.npy` and TCP framing.
 
